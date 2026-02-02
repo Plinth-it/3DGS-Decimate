@@ -29,7 +29,10 @@ pip install -r requirements.txt
 ## Quick Start
 
 ```bash
-# Basic usage (50% reduction typical)
+# Auto-detect radius (recommended for unknown scenes)
+python decimate.py input.ply output.ply --auto
+
+# Manual radius for fine-tuning
 python decimate.py input.ply output.ply --radius 0.01
 
 # High quality preset
@@ -43,13 +46,47 @@ python decimate.py input.ply output.ply -r 0.02 -s 0.3 -m 12 -p 5
 
 | Flag | Name | Default | Description |
 |------|------|---------|-------------|
-| `-r` | `--radius` | 0.01 | Minimum spatial separation. Larger = more aggressive merging |
+| `-a` | `--auto` | false | Auto-detect radius based on scene scale (recommended) |
+| | `--auto-factor` | 2.0 | Multiplier for auto-radius. Higher = more aggressive |
+| `-r` | `--radius` | 0.01 | Manual radius threshold. Larger = more aggressive merging |
 | `-k` | `--scale-bound` | 2.0 | Scale inflation limit. Lower = less blurring |
 | `-s` | `--similarity` | 0.5 | Similarity threshold (0-1). Higher = only merge very similar Gaussians |
 | `-m` | `--max-merge` | 8 | Max Gaussians merged at once. Lower = finer detail preservation |
 | `-p` | `--protect` | 10.0 | Protect top N% important Gaussians from merging |
 | `-v` | `--verbose` | false | Print detailed progress |
 | `-q` | `--quiet` | false | Suppress all output |
+
+### Scene Scale and Auto-Radius
+
+Different 3DGS scenes can have vastly different coordinate scales:
+
+| Scene Type | Typical Bounding Box | Median NN Distance | Suggested Radius |
+|------------|---------------------|-------------------|------------------|
+| Single object (normalized) | ~1-3 units | ~0.002 | 0.005–0.01 |
+| Room-scale scene | ~10-50 units | ~0.01-0.05 | 0.02–0.1 |
+| Large outdoor scene | ~100-500 units | ~0.05-0.2 | 0.1–0.4 |
+
+**The `--auto` flag** samples your point cloud and estimates an appropriate radius automatically:
+
+```bash
+# Let the tool figure out the right radius
+python decimate.py large_scene.ply output.ply --auto -v
+
+# Output shows:
+# Auto-radius estimation (sample of 1000):
+#   Nearest neighbor distances: min=0.003, median=0.061, max=2.58
+#   Auto radius (2.0x median): 0.122
+```
+
+**When to use `--auto`:**
+- Working with scenes of unknown scale
+- Processing scenes from different sources
+- Large outdoor captures (drone, street-level)
+
+**When to use manual `--radius`:**
+- Fine-tuning after initial auto run
+- Consistent pipeline with known scene scales
+- Normalized single-object captures
 
 ### Parameter Tuning Guide
 
@@ -132,40 +169,50 @@ Supports standard 3DGS PLY format with:
 ## Example Output
 
 ```
-$ python decimate.py scene.ply output.ply -r 0.008 -s 0.6 -m 6 -p 10 -v
+$ python decimate.py large_scene.ply output.ply --auto -v
 
-Loading scene.ply...
-Loaded in 0.55s
+Loading large_scene.ply...
+Loaded in 2.54s
 SH coefficients: 45
-Input: 851,722 Gaussians
-Radius threshold: 0.008
-Similarity threshold: 0.6
-Max merge count: 6
+Auto-radius estimation (sample of 1000):
+  Nearest neighbor distances: min=0.002744, median=0.061070, max=2.582474
+  Auto radius (2.0x median): 0.122140
+Auto-detected radius: 0.122140
+Input: 2,999,931 Gaussians
+Radius threshold: 0.122
+Similarity threshold: 0.5
+Max merge count: 8
 Protecting top 10.0% important Gaussians
-Importance sorting: 0.05s
-Protected Gaussians: 85,172
-Hash grid construction: 0.42s
-Thinning & merging: 8.31s
-Merged 412,847 Gaussians into neighbors
-Rejected 89,423 merges due to low similarity
-Output: 438,875 Gaussians (48.5% reduction)
+Importance sorting: 0.22s
+Protected Gaussians: 299,993
+Hash grid construction: 2.24s
+Thinning & merging: 75.67s
+Merged 1,020,468 Gaussians into neighbors
+Rejected 2,864,233 merges due to low similarity
+Output: 1,979,463 Gaussians (34.0% reduction)
 Saving output.ply...
-Done: 851,722 -> 438,875 Gaussians (48.5% reduction)
-Total time: 9.84s
+Done: 2,999,931 -> 1,979,463 Gaussians (34.0% reduction)
+Total time: 108.94s
 ```
 
 ## Python API
 
 ```python
-from decimate import load_ply, save_ply, decimate_gaussians
+from decimate import load_ply, save_ply, decimate_gaussians, estimate_auto_radius
 
 # Load
 data = load_ply("input.ply")
 
+# Option 1: Auto-detect radius (recommended for unknown scenes)
+radius = estimate_auto_radius(data['positions'], multiplier=2.0, verbose=True)
+
+# Option 2: Manual radius
+# radius = 0.01
+
 # Decimate
 result = decimate_gaussians(
     data,
-    radius=0.01,
+    radius=radius,
     scale_bound_factor=2.0,
     similarity_threshold=0.5,
     max_merge_count=8,

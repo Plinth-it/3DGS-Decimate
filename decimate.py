@@ -206,6 +206,72 @@ class SpatialHashGrid:
 
 
 # =============================================================================
+# Auto Radius Estimation
+# =============================================================================
+
+def estimate_auto_radius(
+    positions: np.ndarray,
+    sample_size: int = 1000,
+    multiplier: float = 2.0,
+    verbose: bool = False
+) -> float:
+    """
+    Estimate an appropriate merge radius based on nearest neighbor distances.
+
+    Samples the point cloud and computes median nearest neighbor distance,
+    then multiplies by a factor to get the merge radius.
+
+    Args:
+        positions: Nx3 array of Gaussian positions
+        sample_size: Number of points to sample for estimation
+        multiplier: Factor to multiply median distance by (default 2.0)
+        verbose: Print statistics
+
+    Returns:
+        Estimated radius for merging
+    """
+    n = len(positions)
+    sample_size = min(sample_size, n)
+
+    # Random sample of points
+    np.random.seed(42)
+    sample_idx = np.random.choice(n, sample_size, replace=False)
+    sample = positions[sample_idx]
+
+    # For each sample point, find nearest neighbor distance
+    # Use chunked computation to avoid memory issues with large point clouds
+    min_dists = []
+    chunk_size = 10000
+
+    for i, p in enumerate(sample):
+        min_dist = np.inf
+        # Process positions in chunks
+        for start in range(0, n, chunk_size):
+            end = min(start + chunk_size, n)
+            chunk = positions[start:end]
+            dists = np.sqrt(np.sum((chunk - p) ** 2, axis=1))
+            # Exclude self if in this chunk
+            if start <= sample_idx[i] < end:
+                dists[sample_idx[i] - start] = np.inf
+            chunk_min = np.min(dists)
+            if chunk_min < min_dist:
+                min_dist = chunk_min
+        min_dists.append(min_dist)
+
+    min_dists = np.array(min_dists)
+    median_dist = np.median(min_dists)
+    radius = median_dist * multiplier
+
+    if verbose:
+        print(f"Auto-radius estimation (sample of {sample_size}):")
+        print(f"  Nearest neighbor distances: min={min_dists.min():.6f}, "
+              f"median={median_dist:.6f}, max={min_dists.max():.6f}")
+        print(f"  Auto radius ({multiplier}x median): {radius:.6f}")
+
+    return radius
+
+
+# =============================================================================
 # Gaussian Merging Operations
 # =============================================================================
 
@@ -535,7 +601,13 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  # Basic usage
+  # Auto-detect radius (recommended for unknown scenes)
+  %(prog)s input.ply output.ply --auto
+
+  # Auto with more aggressive factor
+  %(prog)s input.ply output.ply --auto --auto-factor 3.0
+
+  # Manual radius (for fine-tuning)
   %(prog)s input.ply output.ply --radius 0.01
 
   # High quality (conservative merging)
@@ -543,9 +615,6 @@ Examples:
 
   # Aggressive compression
   %(prog)s input.ply output.ply -r 0.02 -s 0.3 -m 12 -p 5
-
-  # Balanced (recommended starting point)
-  %(prog)s input.ply output.ply -r 0.008 -s 0.5 -m 8 -p 10 -v
         """
     )
 
@@ -554,8 +623,20 @@ Examples:
     parser.add_argument(
         '-r', '--radius',
         type=float,
-        default=0.01,
-        help='Radius threshold for merging (default: 0.01). Larger = more aggressive decimation.'
+        default=None,
+        help='Radius threshold for merging. Larger = more aggressive decimation. '
+             'If not specified and --auto is not set, defaults to 0.01.'
+    )
+    parser.add_argument(
+        '-a', '--auto',
+        action='store_true',
+        help='Auto-detect radius based on scene scale (recommended for unknown scenes).'
+    )
+    parser.add_argument(
+        '--auto-factor',
+        type=float,
+        default=2.0,
+        help='Multiplier for auto-radius (default: 2.0). Higher = more aggressive.'
     )
     parser.add_argument(
         '-k', '--scale-bound',
@@ -602,7 +683,7 @@ Examples:
         print(f"Error: Input file not found: {args.input}")
         return 1
 
-    if args.radius <= 0:
+    if args.radius is not None and args.radius <= 0:
         print("Error: Radius must be positive")
         return 1
 
@@ -617,10 +698,25 @@ Examples:
         print(f"Loaded in {time.time() - t_start:.2f}s")
         print(f"SH coefficients: {data['num_sh_coeffs']}")
 
+    # Determine radius
+    if args.auto or args.radius is None:
+        if args.auto:
+            radius = estimate_auto_radius(
+                data['positions'],
+                multiplier=args.auto_factor,
+                verbose=verbose
+            )
+            if not args.quiet:
+                print(f"Auto-detected radius: {radius:.6f}")
+        else:
+            radius = 0.01  # Default fallback
+    else:
+        radius = args.radius
+
     # Decimate
     result = decimate_gaussians(
         data,
-        radius=args.radius,
+        radius=radius,
         scale_bound_factor=args.scale_bound,
         similarity_threshold=args.similarity,
         max_merge_count=args.max_merge,
