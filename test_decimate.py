@@ -6,12 +6,13 @@ Test script to verify the decimation pipeline with synthetic Gaussian data.
 import numpy as np
 from pathlib import Path
 import tempfile
+from unittest.mock import patch
 import sys
 
 # Add current dir to path
 sys.path.insert(0, str(Path(__file__).parent))
 
-from decimate import load_ply, save_ply, decimate_gaussians
+from decimate import load_ply, save_ply, decimate_gaussians, estimate_auto_radius
 
 
 def create_synthetic_gaussians(n: int = 10000, num_sh: int = 45) -> dict:
@@ -158,6 +159,60 @@ def test_full_pipeline():
     print("  ✓ Full pipeline passed")
 
 
+def test_auto_radius():
+    """Both paths match a direct reference and leave the global RNG alone."""
+    data = create_synthetic_gaussians(500)
+    for dtype in (np.float32, np.float64):
+        positions = data['positions'].astype(dtype)
+        positions[1] = positions[0]
+        indices = np.random.RandomState(42).choice(len(positions), 87, replace=False)
+        distances = np.linalg.norm(positions[indices, None] - positions, axis=2)
+        distances[np.arange(len(indices)), indices] = np.inf
+        expected = np.median(distances.min(axis=1)) * 2.0
+
+        state = np.random.get_state()
+        with patch("decimate._MIN_PAIRS_FOR_COLD_IMPORT", 0):
+            actual = estimate_auto_radius(positions, sample_size=87)
+        assert np.array_equal(state[1], np.random.get_state()[1])
+        assert state[2:] == np.random.get_state()[2:]
+        with patch.dict(sys.modules, {"scipy.spatial": None}):
+            fallback = estimate_auto_radius(positions, sample_size=87)
+        assert actual == expected == fallback
+        assert estimate_auto_radius(positions, sample_size=87) == actual
+
+    # Crossing the chunk boundary must still exclude only the sampled index.
+    line = np.zeros((10001, 3))
+    line[:, 0] = np.arange(len(line))
+    with patch.dict(sys.modules, {"scipy.spatial": None}):
+        assert estimate_auto_radius(line, sample_size=7) == 2.0
+
+    # Coincident points contribute zero instead of being silently dropped.
+    points = np.array([[0., 0, 0], [0., 0, 0], [2., 0, 0], [9., 0, 0]])
+    with patch.dict(sys.modules):
+        sys.modules.pop("scipy.spatial", None)
+        assert estimate_auto_radius(points) == 2.0
+        assert "scipy.spatial" not in sys.modules
+    assert estimate_auto_radius(points) == 2.0
+    print("  Auto radius matches reference and NumPy fallback")
+
+
+def test_invalid_radius():
+    for positions in (np.empty((0, 3)), np.zeros((1, 3)), np.zeros((10, 3)),
+                      np.array([[0., 0, 0], [1., np.nan, 0]])):
+        with np.testing.assert_raises(ValueError):
+            estimate_auto_radius(positions)
+
+    data = create_synthetic_gaussians(10)
+    for invalid in (0, -1, np.inf, np.nan):
+        with np.testing.assert_raises(ValueError):
+            estimate_auto_radius(data["positions"], multiplier=invalid)
+        with np.testing.assert_raises(ValueError):
+            decimate_gaussians(data, radius=invalid)
+    with np.testing.assert_raises(ValueError):
+        estimate_auto_radius(data["positions"], sample_size=0)
+    print("  Invalid radii and degenerate samples rejected")
+
+
 def main():
     print("=" * 50)
     print("3DGS Decimate - Test Suite")
@@ -169,6 +224,8 @@ def main():
         test_decimation()
         test_decimation_radius_effect()
         test_full_pipeline()
+        test_auto_radius()
+        test_invalid_radius()
 
         print()
         print("=" * 50)

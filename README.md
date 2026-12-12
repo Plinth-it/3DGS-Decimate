@@ -26,6 +26,14 @@ Or using the requirements file:
 pip install -r requirements.txt
 ```
 
+For faster `--auto` estimates, optionally run `pip install scipy`. The estimator
+builds one nearest-neighbor index for large samples when SciPy is installed.
+Small jobs can avoid loading SciPy by scanning the cloud in NumPy chunks.
+The NumPy path also works without SciPy. Both use the same deterministic sample.
+Automatic estimation requires at least two points and a positive median
+nearest-neighbor distance. For a cloud dominated by duplicate positions,
+choose a positive manual `--radius` in scene units.
+
 ## Quick Start
 
 ```bash
