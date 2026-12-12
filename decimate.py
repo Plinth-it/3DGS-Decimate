@@ -7,6 +7,7 @@ Reduces Gaussian count while preserving visual quality through weighted merging.
 """
 
 import argparse
+import sys
 import numpy as np
 from collections import defaultdict
 from pathlib import Path
@@ -162,6 +163,8 @@ class SpatialHashGrid:
     """
 
     def __init__(self, positions: np.ndarray, cell_size: float):
+        if not np.isfinite(cell_size) or cell_size <= 0:
+            raise ValueError("Radius must be finite and positive")
         self.cell_size = cell_size
         self.positions = positions
 
@@ -209,6 +212,44 @@ class SpatialHashGrid:
 # Auto Radius Estimation
 # =============================================================================
 
+def _chunked_neighbor_distances(positions, sample_idx):
+    """Keep the NumPy-only path bounded to one chunk per sample."""
+    distances = []
+    for idx in sample_idx:
+        nearest = np.inf
+        for start in range(0, len(positions), 10000):
+            chunk = positions[start:start + 10000]
+            dists = np.sqrt(np.sum((chunk - positions[idx]) ** 2, axis=1))
+            if start <= idx < start + len(chunk):
+                dists[idx - start] = np.inf
+            nearest = min(nearest, np.min(dists))
+        distances.append(nearest)
+    return np.asarray(distances)
+
+
+# For small one-off CLI jobs, importing SciPy can cost more than the entire scan.
+_MIN_PAIRS_FOR_COLD_IMPORT = 10_000_000
+
+
+def _sample_neighbor_distances(positions, sample_idx):
+    """Distance to the nearest other point, including coincident points."""
+    if (len(positions) * len(sample_idx) < _MIN_PAIRS_FOR_COLD_IMPORT
+            and "scipy.spatial" not in sys.modules):
+        return _chunked_neighbor_distances(positions, sample_idx)
+    try:
+        from scipy.spatial import cKDTree
+    except ImportError:
+        return _chunked_neighbor_distances(positions, sample_idx)
+
+    sample = positions[sample_idx]
+    # One result is the sample itself. For ties both distances are zero.
+    _, indices = cKDTree(positions).query(sample, k=2)
+    if np.any(indices[:, 1] >= len(positions)):
+        raise ValueError("Point distances exceed the supported range")
+    # Use the same dtype and arithmetic as the original float32 PLY path.
+    return np.sqrt(np.sum((positions[indices[:, 1]] - sample) ** 2, axis=1))
+
+
 def estimate_auto_radius(
     positions: np.ndarray,
     sample_size: int = 1000,
@@ -231,36 +272,24 @@ def estimate_auto_radius(
         Estimated radius for merging
     """
     n = len(positions)
+    if n < 2:
+        raise ValueError("Auto radius requires at least two points")
+    if not isinstance(sample_size, (int, np.integer)) or sample_size < 1:
+        raise ValueError("Sample size must be a positive integer")
+    if not np.isfinite(multiplier) or multiplier <= 0:
+        raise ValueError("Auto radius multiplier must be finite and positive")
+    if not np.isfinite(positions).all():
+        raise ValueError("Positions must be finite")
+
+    # Match the original sample without reseeding the caller's global RNG.
     sample_size = min(sample_size, n)
-
-    # Random sample of points
-    np.random.seed(42)
-    sample_idx = np.random.choice(n, sample_size, replace=False)
-    sample = positions[sample_idx]
-
-    # For each sample point, find nearest neighbor distance
-    # Use chunked computation to avoid memory issues with large point clouds
-    min_dists = []
-    chunk_size = 10000
-
-    for i, p in enumerate(sample):
-        min_dist = np.inf
-        # Process positions in chunks
-        for start in range(0, n, chunk_size):
-            end = min(start + chunk_size, n)
-            chunk = positions[start:end]
-            dists = np.sqrt(np.sum((chunk - p) ** 2, axis=1))
-            # Exclude self if in this chunk
-            if start <= sample_idx[i] < end:
-                dists[sample_idx[i] - start] = np.inf
-            chunk_min = np.min(dists)
-            if chunk_min < min_dist:
-                min_dist = chunk_min
-        min_dists.append(min_dist)
-
-    min_dists = np.array(min_dists)
+    sample_idx = np.random.RandomState(42).choice(n, sample_size, replace=False)
+    min_dists = _sample_neighbor_distances(positions, sample_idx)
     median_dist = np.median(min_dists)
     radius = median_dist * multiplier
+    if not np.isfinite(radius) or radius <= 0:
+        raise ValueError("Cannot infer a positive radius from these points. "
+                         "For coincident positions, specify --radius explicitly.")
 
     if verbose:
         print(f"Auto-radius estimation (sample of {sample_size}):")
@@ -683,7 +712,7 @@ Examples:
         print(f"Error: Input file not found: {args.input}")
         return 1
 
-    if args.radius is not None and args.radius <= 0:
+    if args.radius is not None and (not np.isfinite(args.radius) or args.radius <= 0):
         print("Error: Radius must be positive")
         return 1
 
@@ -699,19 +728,19 @@ Examples:
         print(f"SH coefficients: {data['num_sh_coeffs']}")
 
     # Determine radius
-    if args.auto or args.radius is None:
-        if args.auto:
+    radius = args.radius if args.radius is not None else 0.01
+    if args.auto:
+        try:
             radius = estimate_auto_radius(
                 data['positions'],
                 multiplier=args.auto_factor,
                 verbose=verbose
             )
-            if not args.quiet:
-                print(f"Auto-detected radius: {radius:.6f}")
-        else:
-            radius = 0.01  # Default fallback
-    else:
-        radius = args.radius
+        except ValueError as error:
+            print(f"Error: {error}")
+            return 1
+        if not args.quiet:
+            print(f"Auto-detected radius: {radius:.6f}")
 
     # Decimate
     result = decimate_gaussians(
